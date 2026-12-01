@@ -37,7 +37,7 @@ sudo ./lab_log_forensics_setup.sh "Ivanov_I_I"
 
 Реальные журналы системы скрипт не изменяет.
 
-## Проверка устранения
+## Проверка устранения (задание 5 — по желанию)
 
 ```bash
 cp -a /opt/lab_case/etc /root/hardening
