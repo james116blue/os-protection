@@ -6,7 +6,8 @@
 
     var/log/auth.log           — sshd, pam, sudo
     var/log/syslog             — systemd, cron, ядро
-    var/log/nginx/access.log   — веб-доступ, в том числе разведка
+    var/log/apache2/access.log  — веб-доступ: разведка и эксплуатация CVE
+    var/log/apache2/error.log   — ошибки Apache, включая версию и CGI
     var/log/audit/audit.log    — события auditd (USER_CMD / SYSCALL / EXECVE / PATH)
     opt/incident/ticket.md     — заявка на расследование
     opt/incident/artifacts/    — найденные на хосте артефакты
@@ -148,6 +149,10 @@ def build(args):
     key_comment = "kali@k" + hexstr(rnd, 4)
     exfil_host = "cdn-" + hexstr(rnd, 4) + ".example.net"
     internal_ip = "10.0.%d.%d" % (rnd.randint(4, 8), rnd.randint(2, 40))
+    # второй адрес — «фоновый» шум интернета: перебор без успеха
+    noise_ip = "185.220.%d.%d" % (rnd.randint(161, 220), rnd.randint(2, 250))
+    webshell = "up_" + hexstr(rnd, 6) + ".php"
+    admin_pw = "Summer" + str(rnd.randint(2020, 2026)) + "!"
     session = rnd.randint(2, 9)
 
     t_scan = at(d0, rnd.randint(7, 8), rnd.randint(0, 59), rnd.randint(0, 59))
@@ -157,7 +162,7 @@ def build(args):
     t_keys = t_login + timedelta(minutes=3, seconds=37)
     t_ufw = t_login + timedelta(minutes=4, seconds=2)
     t_out = t_login + timedelta(minutes=21, seconds=15)
-    t_web = at(d1, 4, rnd.randint(5, 30), rnd.randint(0, 59))
+    t_web = t_login - timedelta(minutes=38, seconds=rnd.randint(0, 40))
     t_login2 = at(d2, 3, 28, rnd.randint(5, 55))
     t_cron = t_login2 + timedelta(minutes=1, seconds=rnd.randint(5, 50))
     t_tar = t_login2 + timedelta(minutes=16, seconds=18)
@@ -165,7 +170,7 @@ def build(args):
     t_out2 = t_login2 + timedelta(minutes=24, seconds=31)
 
     audit = Audit(rnd)
-    auth, sysl, nginx = Line(), Line(), Line()
+    auth, sysl, apache, aerr = Line(), Line(), Line(), Line()
 
     # ------------------------------------------------------------- auth ---
     def cron_root(dt, cmd):
@@ -240,20 +245,17 @@ def build(args):
         auth.add(dt, "%s %s sshd[%d]: Failed password for invalid user root from %s port %d ssh2"
                  % (syslog_ts(dt), host, 1209 + i, internal_ip, 44210 + i * 8))
 
-    # ---- инцидент: перебор, затем успешный вход ----
+    # ---- фон: шумный перебор из интернета (к успеху не приводит) ----
     for i in range(12):
         dt = t_brute + timedelta(seconds=i * rnd.randint(7, 18))
         pid = 2200 + i
-        if i % 4 == 3:
-            decoy = rnd.choice(["docker", "ubuntu", "ftpuser"])
-            auth.add(dt, "%s %s sshd[%d]: Invalid user %s from %s port %d"
-                     % (syslog_ts(dt), host, pid, decoy, atk, atk_p + i))
-            auth.add(dt, "%s %s sshd[%d]: Failed password for invalid user %s from %s port %d ssh2"
-                     % (syslog_ts(dt), host, pid, decoy, atk, atk_p + i))
-        else:
-            auth.add(dt, "%s %s sshd[%d]: Failed password for invalid user %s from %s port %d ssh2"
-                     % (syslog_ts(dt), host, pid, admin, atk, atk_p + i))
+        decoy = rnd.choice(["docker", "ubuntu", "ftpuser"])
+        auth.add(dt, "%s %s sshd[%d]: Invalid user %s from %s port %d"
+                 % (syslog_ts(dt), host, pid, decoy, noise_ip, atk_p + i))
+        auth.add(dt, "%s %s sshd[%d]: Failed password for invalid user %s from %s port %d ssh2"
+                 % (syslog_ts(dt), host, pid, decoy, noise_ip, atk_p + i))
 
+    # ---- инцидент: вход по паролю, добытому из веб-приложения ----
     inc_pid = ssh_ok(t_login, admin, admin_uid, atk)
     sudo(admin, t_shadow, "/usr/bin/cat /etc/shadow")
     sudo(admin, t_keys, "/usr/bin/tee -a /root/.ssh/authorized_keys")
@@ -283,7 +285,7 @@ def build(args):
              "apparmor=\"STATUS\" operation=\"profile_load\" profile=\"unconfined\" "
              "name=\"lsb_release\" pid=431 comm=\"apparmor_parser\""
              % (syslog_ts(at(d0, 6, 40, 2)), host, epoch(at(d0, 6, 40, 2))))
-    sysl.add(at(d0, 6, 41, 9), "%s %s systemd[1]: Started nginx - high performance web server."
+    sysl.add(at(d0, 6, 41, 9), "%s %s systemd[1]: Started The Apache HTTP Server."
              % (syslog_ts(at(d0, 6, 41, 9)), host))
 
     # закрепление: cron пользователя www-data
@@ -305,28 +307,71 @@ def build(args):
              "%s %s systemd[1]: Stopped Uncomplicated firewall."
              % (syslog_ts(t_ufw + timedelta(seconds=1)), host))
 
-    # ---------------------------------------------------- nginx access ----
-    def http(dt, ip, method, path, code, size, ua="Mozilla/5.0 (X11; Linux x86_64)"):
-        nginx.add(dt, '%s - - [%s +0000] "%s %s HTTP/1.1" %d %d "-" "%s"'
-                  % (ip, dt.strftime("%d/%b/%Y:%H:%M:%S"), method, path, code, size, ua))
+    # --------------------------------------------------- apache access ----
+    # Web-вектор: Apache 2.4.49 собран из исходников и не обновлялся.
+    # Уязвимость CVE-2021-41773: обход каталога через ".%2e", а при
+    # включённом mod_cgi — выполнение команд через /bin/sh.
+    def http(dt, ip, method, path, code, size,
+             ua="Mozilla/5.0 (X11; Linux x86_64)", referer="-"):
+        apache.add(dt, '%s - - [%s +0000] "%s %s HTTP/1.1" %d %d "%s" "%s"'
+                   % (ip, dt.strftime("%d/%b/%Y:%H:%M:%S"), method, path,
+                      code, size, referer, ua))
 
+    def errlog(dt, level, msg):
+        aerr.add(dt, "[%s] [%s] [pid %d] %s"
+                 % (dt.strftime("%a %b %d %H:%M:%S.000000"), level,
+                    rnd.randint(900, 1300), msg))
+
+    # штатный трафик
     for h in (9, 12, 15, 18, 21):
         for _ in range(2):
             dt = at(d0, h, rnd.randint(0, 59), rnd.randint(0, 59))
             http(dt, "10.0.%d.%d" % (rnd.randint(0, 3), rnd.randint(2, 90)),
                  "GET", rnd.choice(["/", "/static/app.js", "/static/style.css"]),
                  200, rnd.randint(1800, 9000))
-    for h in (5, 7, 11, 16, 20):
+    for h in (5, 7, 20):
         for _ in range(2):
             dt = at(d1, h, rnd.randint(0, 59), rnd.randint(0, 59))
             http(dt, "10.0.%d.%d" % (rnd.randint(0, 3), rnd.randint(2, 90)),
                  "GET", rnd.choice(["/", "/static/app.js"]), 200, rnd.randint(1800, 9000))
 
-    # разведка с адреса атакующего
-    for i, path in enumerate(["/admin/", "/.env", "/wp-login.php", "/backup.zip",
-                              "/.git/config", "/server-status"]):
-        http(t_web + timedelta(seconds=i * 12 + rnd.randint(0, 9)),
-             atk, "GET", path, 404, 162, "Mozilla/5.0 (compatible; Nmap Scripting Engine)")
+    # запуск веб-сервера: видна версия (2.4.49 — уязвимая)
+    errlog(at(d0, 6, 41, 9), "mpm_prefork:notice",
+         "AH00163: Apache/2.4.49 (Unix) configured -- resuming normal operations")
+    errlog(at(d0, 6, 41, 9), "core:notice", "AH00094: Command line: '/usr/local/apache2/bin/httpd'")
+
+    # разведка
+    for i, path in enumerate(["/admin/", "/.env", "/backup.zip", "/.git/config",
+                              "/cgi-bin/", "/server-status"]):
+        dt = t_web + timedelta(seconds=i * 11 + rnd.randint(0, 9))
+        http(dt, atk, "GET", path, 404 if path != "/cgi-bin/" else 403, 199,
+             "Mozilla/5.0 (compatible; Nmap Scripting Engine)")
+
+    # CVE-2021-41773: обход каталога и чтение файлов
+    t_cve1 = t_web + timedelta(minutes=2, seconds=rnd.randint(0, 30))
+    http(t_cve1, atk, "GET",
+         "/cgi-bin/.%2e/.%2e/.%2e/.%2e/etc/passwd", 200, 1723)
+    http(t_cve1 + timedelta(seconds=27), atk, "GET",
+         "/cgi-bin/.%2e/.%2e/.%2e/.%2e/etc/shadow", 403, 199)
+    http(t_cve1 + timedelta(seconds=44), atk, "GET",
+         "/cgi-bin/.%2e/.%2e/.%2e/.%2e/etc/apache2/apache2.conf", 404, 199)
+
+    # CVE-2021-41773: выполнение команд через /bin/sh
+    t_rce = t_cve1 + timedelta(minutes=2, seconds=rnd.randint(0, 40))
+    http(t_rce, atk, "POST",
+         "/cgi-bin/.%2e/%2e%2e/%2e%2e/%2e%2e/bin/sh", 200, 45, "curl/7.88.1")
+    errlog(t_rce, "cgi:warn",
+         "[client %s:%d] AH01220: Timeout waiting for output from CGI script "
+         "/usr/local/apache2/cgi-bin/.%%2e/%%2e%%2e/%%2e%%2e/bin/sh"
+         % (atk, rnd.randint(50000, 60000)))
+
+    # веб-шелл и чтение .env с паролем администратора
+    t_shell = t_rce + timedelta(minutes=1, seconds=rnd.randint(0, 50))
+    http(t_shell, atk, "GET", "/uploads/%s?c=id" % webshell, 200, 41, "curl/7.88.1")
+    http(t_shell + timedelta(seconds=63), atk, "GET",
+         "/uploads/%s?c=cat%%20/var/www/.env" % webshell, 200, 268, "curl/7.88.1")
+    http(t_shell + timedelta(seconds=95), atk, "GET",
+         "/uploads/%s?c=cat%%20/etc/passwd" % webshell, 200, 1723, "curl/7.88.1")
 
     # ---------------------------------------------------------- audit -----
     cwd = "/home/" + admin
@@ -346,14 +391,15 @@ def build(args):
                      "lab_persist", inc_pid2 + 1)
     # штатное событие для фона
     audit.exec_event(at(d0, 6, 43, 12), "deploy", 1001, 1, "/home/deploy",
-                     ["/usr/bin/systemctl", "restart", "nginx"], "lab_sudo", 1088, "pts/2")
+                     ["/usr/bin/systemctl", "restart", "apache2"], "lab_sudo", 1088, "pts/2")
 
     # ------------------------------------------------------ файлы на диск --
     out = args.out
     files = {
         "auth": ("var/log/auth.log", auth.text()),
         "syslog": ("var/log/syslog", sysl.text()),
-        "nginx": ("var/log/nginx/access.log", nginx.text()),
+        "apache": ("var/log/apache2/access.log", apache.text()),
+        "apache_err": ("var/log/apache2/error.log", aerr.text()),
         "audit": ("var/log/audit/audit.log", audit.text()),
     }
     for rel, content in files.values():
@@ -469,18 +515,57 @@ LOGLEVEL=low
 IPV6=yes
 """)
 
-    put("etc/nginx/sites-available/default", """server {
-    listen 80 default_server;
-    root /var/www/html;
-    index index.html;
-    # upload endpoint, оставлен после тестового интеграционного стенда
-    location /u/ {
-        client_body_temp_path /tmp;
-        dav_methods PUT;
-        allow all;
-    }
-}
-""")
+    put("usr/local/apache2/conf/httpd.conf", """# Apache 2.4.49, собран из исходников (не пакет Debian),
+# поэтому обновления безопасности не приходили автоматически.
+ServerRoot "/usr/local/apache2"
+Listen 80
+ServerName {host}
+LoadModule mpm_prefork_module modules/mod_mpm_prefork.so
+LoadModule authz_core_module modules/mod_authz_core.so
+LoadModule cgid_module modules/mod_cgid.so
+LoadModule dir_module modules/mod_dir.so
+DocumentRoot "/var/www/html"
+ErrorLog "logs/error_log"
+CustomLog "logs/access_log" combined
+
+# ВНИМАНИЕ: так делать нельзя — открывает доступ ко всей файловой системе
+<Directory />
+    AllowOverride None
+    Require all granted
+</Directory>
+
+<Directory "/usr/local/apache2/cgi-bin">
+    AllowOverride None
+    Options +ExecCGI
+    Require all granted
+</Directory>
+
+<Directory "/var/www/html">
+    Options Indexes FollowSymLinks
+    AllowOverride None
+    Require all granted
+</Directory>
+
+<Files ".env">
+    Require all denied
+</Files>
+""".format(host=host))
+
+    put("opt/incident/artifacts/apache-version.txt",
+        "$ /usr/local/apache2/bin/apachectl -v\n"
+        "Server version: Apache/2.4.49 (Unix)\n"
+        "Server built:   Sep 15 2021 12:04:31\n\n"
+        "# установлен из исходников в /usr/local/apache2\n"
+        "# пакетный apache2 (apt) не используется\n")
+
+    put("opt/incident/artifacts/var-www-env.txt",
+        "# файл /var/www/.env, прочитанный через веб-шелл\n"
+        "APP_ENV=production\n"
+        "DB_HOST=127.0.0.1\n"
+        "DB_USER=app\n"
+        "DB_PASS=Ch4ng3Me!\n"
+        "ADMIN_USER={admin}\n"
+        "ADMIN_PASS={pw}\n".format(admin=admin, pw=admin_pw))
 
     sha = hashlib.sha256(open(persist_path, "rb").read()).hexdigest()
 
@@ -494,6 +579,9 @@ IPV6=yes
         "exfil_host": exfil_host,
         "incident_window": "%s .. %s" % (t_login.strftime("%Y-%m-%d %H:%M:%S"),
                                          t_out2.strftime("%Y-%m-%d %H:%M:%S")),
+        "cve": "CVE-2021-41773 (Apache 2.4.49, path traversal -> RCE)",
+        "webshell": "/uploads/" + webshell,
+        "admin_password_leak": "/var/www/.env",
         "persist_path": "/tmp/.cache/" + persist_name,
         "persist_sha256": sha,
     }

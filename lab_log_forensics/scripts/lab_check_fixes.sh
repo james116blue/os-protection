@@ -121,20 +121,27 @@ else
 fi
 echo
 
-echo "6. Веб-сервер: endpoint /u/"
-NG="$DIR/etc/nginx/sites-available/default"
-if [ -f "$NG" ]; then
-    if grep -q 'location /u/' "$NG"; then
-        if grep -A5 'location /u/' "$NG" | grep -Eq 'allow all'; then
-            bad "в nginx остался загрузочный endpoint /u/ c allow all"
-        else
-            ok "endpoint /u/ ограничен (allow all убран)"
-        fi
+echo "6. Веб-сервер: эксплуатация CVE-2021-41773"
+HTTPD="$DIR/usr/local/apache2/conf/httpd.conf"
+[ -f "$HTTPD" ] || HTTPD="$DIR/etc/apache2/apache2.conf"
+if [ -f "$HTTPD" ]; then
+    # Причина уязвимости: Require all granted для всего корня ФС
+    if awk '/<Directory *\/>/,/<\/Directory>/' "$HTTPD" | grep -q 'Require all granted'; then
+        bad "в $HTTPD у <Directory /> стоит Require all granted — обход каталога работает"
     else
-        ok "endpoint /u/ удалён"
+        ok "доступ ко всему корню ФС закрыт (Require all denied)"
+    fi
+    # Второй фактор: включённый CGI на /cgi-bin
+    if grep -Eq '^[[:space:]]*LoadModule[[:space:]]+cgid_module' "$HTTPD"; then
+        bad "модуль mod_cgid загружен — через обход можно выполнять команды"
+    else
+        ok "mod_cgid отключён"
+    fi
+    if awk '/<Directory ".*cgi-bin">/,/<\/Directory>/' "$HTTPD" | grep -q 'ExecCGI'; then
+        bad "в каталоге cgi-bin включён ExecCGI — уберите или закройте каталог"
     fi
 else
-    skip "нет $NG"
+    ok "конфигурация Apache удалена"
 fi
 echo
 
